@@ -1,0 +1,52 @@
+# Dokumentasi Integrasi FlowRipple - Hospital ERP
+
+Dokumentasi ini menjelaskan implementasi dan penggunaan FlowRipple sebagai mesin orkestrasi event dan workflow transaksional di dalam sistem Hospital ERP.
+
+## 1. Arsitektur Umum
+FlowRipple diintegrasikan pada lapisan backend (FastAPI) untuk menangani logika yang biasanya memerlukan *background workers*, *delayed tasks*, atau pengiriman notifikasi multi-channel.
+
+- **Client Location**: [backend/app/core/flowripple.py](file:///e:/Project/docker/hospital-erp-base/backend/app/core/flowripple.py)
+- **Pattern**: Asynchronous Fire-and-Forget menggunakan `asyncio.create_task`.
+- **Infrasruktur**: Menggunakan REST API Flowripple (`v1/trigger`) sehingga tidak memerlukan dependency berat di sisi server.
+
+## 2. Fitur Utama Implementasi
+### a. Idempotency Support
+Sistem mendukung `X-Idempotency-Key` untuk mencegah pengolahan workflow ganda jika terjadi *retry* jaringan. Kunci idempotensi biasanya diambil dari ID unik entitas (User ID atau Hospital ID).
+
+### b. Payload Structure
+Setiap event dikirim dengan payload flat yang mencakup:
+- Identitas entitas terkait (`userId`, `hospitalId`).
+- Data pendukung (`email`, [name](file:///e:/Project/docker/hospital-erp-base/backend/app/domain/users/services.py#472-523), `city`).
+- `timestamp`: Dalam format milidetik (Javascript style) untuk kompatibilitas workflow.
+
+## 3. Daftar Event Terintegrasi
+
+| Event Identifier | Trigger Point | Tujuan Utama |
+| :--- | :--- | :--- |
+| `user.registration` | [domain/users/services.py](file:///e:/Project/docker/hospital-erp-base/backend/app/domain/users/services.py) | Onboarding user baru, Welcome email. |
+| `hospital.created` | [domain/tenants/services.py](file:///e:/Project/docker/hospital-erp-base/backend/app/domain/tenants/services.py) | Setup tenant baru, Sales alert, Onboarding RS. |
+| `user.password_reset`| [domain/auth/router.py](file:///e:/Project/docker/hospital-erp-base/backend/app/domain/auth/router.py) | Pengiriman link reset via dashboard UI. |
+
+## 4. Cara Penggunaan Developer
+Untuk menambahkan event baru, cukup panggil client `flowripple` di bagian service atau router:
+
+```python
+from app.core.flowripple import flowripple
+import asyncio
+
+# Contoh penambahan event baru
+asyncio.create_task(
+    flowripple.trigger(
+        "nama.event", 
+        {"key": "value"},
+        idempotency_key="unique_string"
+    )
+)
+```
+
+## 5. Pengujian
+Gunakan skrip helper di folder `backend/` untuk memverifikasi koneksi:
+- `python test_flowripple.py` (User Registration)
+- `python test_flowripple_hospital.py` (Hospital Creation)
+- `python test_flowripple_pwd.py` (Password Reset)
+- `python test_flowripple_idempotency.py` (Idempotency Check)

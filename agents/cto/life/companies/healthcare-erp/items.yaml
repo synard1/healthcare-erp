@@ -1,0 +1,22 @@
+- company_id: dbbce7e6-9311-4973-be45-25c3d9f65ce8
+- project_goal: "Become number one manage service provider, best it consultant and best software developer company"
+- industry: healthcare/ERP
+- tech_stack:
+  - backend: FastAPI (Python)
+  - frontend: React/TypeScript/Vite
+  - databases: PostgreSQL 15
+  - infrastructure: Docker, Docker Compose, Nginx
+- services:
+  - core_api: port 8000
+  - inventory_service: port 8002
+  - ris_pacs_service: port 8003
+  - orthanc_dicom: port 8043
+  - gateway: port 80/443
+- hiring_needs:
+  - backend_lead: required
+  - frontend_lead: required
+  - devops_dba: required
+  - qa_engineer: required
+- compliance_requirements: HIPAA
+- current_team_size: 3
+- onboarding_date: 2026-03-19

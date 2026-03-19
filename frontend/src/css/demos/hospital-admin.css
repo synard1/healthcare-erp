@@ -1,0 +1,143 @@
+@layer components {
+  /* Variables */
+  .hospital-admin {
+    --sidebar-transition-duration: 0.3s;
+    --sidebar-transition-timing: ease;
+    --sidebar-width: 280px;
+    --sidebar-width-collapse: 80px;
+    --sidebar-default-width: 280px;
+    --header-height: 70px;
+  }
+
+  @media (max-width: theme(--breakpoint-lg)) {
+    .hospital-admin {
+      --sidebar-width: 280px;
+      --header-height: 60px;
+    }
+  }
+
+  /* Base */
+  .hospital-admin .header {
+    height: var(--header-height);
+  }
+
+  .hospital-admin .sidebar {
+    width: var(--sidebar-width);
+  }
+
+  .hospital-admin.header-fixed .wrapper {
+    padding-top: var(--header-height);
+  }
+
+  /* Desktop mode */
+  @media (min-width: theme(--breakpoint-lg)) {
+    .hospital-admin .sidebar {
+      width: var(--sidebar-width);
+      transition: width var(--sidebar-transition-duration)
+        var(--sidebar-transition-timing);
+    }
+
+    .hospital-admin .sidebar .sidebar-header {
+      height: var(--header-height);
+    }
+
+    .hospital-admin .sidebar .sidebar-wrapper {
+      width: var(--sidebar-default-width);
+    }
+
+    .hospital-admin .sidebar .sidebar-logo {
+      width: var(--sidebar-default-width);
+    }
+
+    .hospital-admin .sidebar .small-logo {
+      display: none !important;
+    }
+
+    .hospital-admin.sidebar-fixed .wrapper {
+      padding-inline-start: var(--sidebar-width) !important;
+    }
+
+    .hospital-admin.sidebar-fixed.header-fixed .header {
+      inset-inline-start: var(--sidebar-width) !important;
+    }
+
+    .hospital-admin.sidebar-fixed.header-fixed .wrapper {
+      padding-top: var(--header-height);
+    }
+
+    .hospital-admin.sidebar-collapse {
+      --sidebar-width: var(--sidebar-width-collapse);
+    }
+
+    .hospital-admin.sidebar-collapse .sidebar {
+      transition: width var(--sidebar-transition-duration)
+        var(--sidebar-transition-timing);
+    }
+
+    .hospital-admin.sidebar-collapse .sidebar:hover {
+      width: var(--sidebar-default-width);
+    }
+
+    .hospital-admin.sidebar-collapse .sidebar:not(:hover) .default-logo {
+      display: none !important;
+    }
+
+    .hospital-admin.sidebar-collapse .sidebar:not(:hover) .small-logo {
+      display: flex !important;
+    }
+
+    .hospital-admin.sidebar-collapse
+      .sidebar:not(:hover)
+      [data-slot='accordion-menu-title'],
+    .hospital-admin.sidebar-collapse .sidebar:not(:hover) [data-slot='badge'],
+    .hospital-admin.sidebar-collapse
+      .sidebar:not(:hover)
+      [data-slot='accordion-menu-sub-indicator'] {
+      display: none !important;
+      transition: none !important;
+      animation: none !important;
+    }
+
+    .hospital-admin.sidebar-collapse
+      .sidebar:not(:hover)
+      [data-slot='accordion-menu-sub-content'] {
+      visibility: hidden;
+      position: absolute;
+      height: 0;
+      width: 0;
+    }
+
+    .hospital-admin.sidebar-collapse
+      .sidebar:not(:hover)
+      [data-slot='accordion-menu-label'] {
+      visibility: hidden;
+      position: relative;
+    }
+
+    .hospital-admin.sidebar-collapse
+      .sidebar:not(:hover)
+      [data-slot='accordion-menu-label']::before {
+      content: '...';
+      color: currentColor;
+      font-size: inherit;
+      position: absolute;
+      visibility: visible;
+      display: inline-block;
+      bottom: 50%;
+      inset-inline-start: 0;
+      margin-inline-start: -0.15rem;
+      top: 0.25rem;
+      transform: translateX(100%);
+    }
+  }
+
+  .hospital-admin.layout-initialized .wrapper {
+    transition: padding-inline-start var(--sidebar-transition-duration)
+      var(--sidebar-transition-timing);
+  }
+
+  .hospital-admin.layout-initialized .header {
+    transition: inset-inline-start var(--sidebar-transition-duration)
+      var(--sidebar-transition-timing);
+  }
+}

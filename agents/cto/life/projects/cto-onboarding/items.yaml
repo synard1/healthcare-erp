@@ -1,0 +1,22 @@
+- project_type: cto_onboarding
+- start_date: 2026-03-19
+- expected_duration: 4-6 weeks
+- milestones:
+  - discovery: Week 1
+  - standards_architecture: Week 2
+  - hiring: Weeks 3-4
+  - onboarding: Ongoing after hiring
+- deliverables:
+  - technical_standards_doc
+  - architecture_assessment_report
+  - codebase_audit_findings
+  - hiring_plan_and_job_descriptions
+  - ci_cd_configuration
+  - compliance_checklist
+  - monitoring_strategy
+- stakeholders:
+  - ceo: fcd8d50f-4daa-48a9-8c8e-63eb05f43e48
+  - founding_engineer: cfa119f2-369e-4569-97bf-ff3273d3e6b2
+- blockers:
+  - hiring_budget_approval: pending
+  - founding_engineer_time: needs_coordination

@@ -1,0 +1,827 @@
+"""
+Refactored Products Router - Demonstrates the new endpoint structure with comprehensive caching.
+Provides product management with optimized performance and intelligent cache invalidation.
+"""
+
+import uuid
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, status, Query
+
+from app.core.dependencies import get_current_user_payload
+from app.domain.rbac import schemas
+from app.core.exceptions import EntityNotFoundException, EntityAlreadyExistsException, ForbiddenException
+
+router = APIRouter()
+
+# ==================== PRODUCT CRUD OPERATIONS ====================
+
+@router.get("/products", response_model=List[schemas.ProductResponse])
+async def list_products(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
+    search: Optional[str] = Query(None, description="Search products by name or description"),
+    is_active: Optional[bool] = Query(None, description="Filter by active status"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    List products with filtering, pagination, and caching.
+    Cache: 30 minutes for product list
+    """
+    cache_key = CacheKeys.product_info("all")
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Build query with filters
+    query = select(Product)
+    
+    if search:
+        query = query.filter(
+            (Product.name.ilike(f"%{search}%")) | 
+            (Product.description.ilike(f"%{search}%"))
+        )
+    
+    if is_active is not None:
+        query = query.filter(Product.is_active == is_active)
+    
+    query = query.offset(skip).limit(limit).order_by(Product.sort_order, Product.name)
+    
+    result = await db.execute(query)
+    products = list(result.scalars().all())
+    
+    # Cache the result
+    await cache_service.set(cache_key, products, CacheTTL.PRODUCT_DATA)
+    
+    return products
+
+
+@router.get("/products/{product_id}", response_model=schemas.ProductResponse)
+async def get_product(
+    product_id: uuid.UUID,
+    include_modules: bool = Query(False, description="Include modules in response"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get a specific product by ID.
+    Cache: 30 minutes for product info
+    """
+    cache_key = CacheKeys.product_info(str(product_id))
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Query with optional module loading
+    query = select(Product)
+    if include_modules:
+        query = query.options(selectinload(Product.modules))
+    
+    query = query.filter(Product.id == product_id)
+    result = await db.execute(query)
+    product = result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Cache the result
+    await cache_service.set(cache_key, product, CacheTTL.PRODUCT_DATA)
+    
+    return product
+
+
+@router.post("/products", response_model=schemas.ProductResponse, status_code=status.HTTP_201_CREATED)
+async def create_product(
+    product_in: schemas.ProductCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Create a new product.
+    Cache Invalidation: Clears product lists and related caches
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can create products")
+    
+    # Check for duplicates
+    existing = await db.execute(select(Product).filter(Product.name == product_in.name))
+    if existing.scalar_one_or_none():
+        raise EntityAlreadyExistsException(entity_name="Product", conflict_field="name")
+    
+    if product_in.sku:
+        existing_sku = await db.execute(select(Product).filter(Product.sku == product_in.sku))
+        if existing_sku.scalar_one_or_none():
+            raise EntityAlreadyExistsException(entity_name="Product", conflict_field="sku")
+    
+    # Create product
+    db_product = Product(**product_in.model_dump())
+    db.add(db_product)
+    await db.commit()
+    await db.refresh(db_product)
+    
+    # Invalidate related caches
+    await cache_invalidation_service.invalidate_product(str(db_product.id))
+    
+    return db_product
+
+
+@router.patch("/products/{product_id}", response_model=schemas.ProductResponse)
+async def update_product(
+    product_id: uuid.UUID,
+    product_in: schemas.ProductUpdate,
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Update a specific product using Supabase REST API.
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can update products")
+    
+    # Get existing product first
+    from app.core.supabase_client import supabase_client
+    
+    try:
+        # Get product to verify it exists
+        response = await supabase_client.client.get(
+            f"{supabase_client.supabase_url}/rest/v1/products",
+            params={"id": f"eq.{product_id}", "select": "*"},
+            headers=supabase_client.headers
+        )
+        
+        if response.status_code != 200:
+            raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+        
+        data = response.json()
+        if not data:
+            raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+        
+        # Check for duplicate name/sku
+        update_data = product_in.model_dump(exclude_unset=True)
+        
+        if "name" in update_data:
+            # Check if name already exists
+            name_check = await supabase_client.client.get(
+                f"{supabase_client.supabase_url}/rest/v1/products",
+                params={"name": f"eq.{update_data['name']}", "select": "id"},
+                headers=supabase_client.headers
+            )
+            
+            if name_check.status_code == 200:
+                existing_products = name_check.json()
+                for existing in existing_products:
+                    if existing.get("id") != str(product_id):
+                        raise EntityAlreadyExistsException(entity_name="Product", conflict_field="name")
+        
+        if "sku" in update_data and update_data["sku"]:
+            # Check if SKU already exists
+            sku_check = await supabase_client.client.get(
+                f"{supabase_client.supabase_url}/rest/v1/products",
+                params={"sku": f"eq.{update_data['sku']}", "select": "id"},
+                headers=supabase_client.headers
+            )
+            
+            if sku_check.status_code == 200:
+                existing_products = sku_check.json()
+                for existing in existing_products:
+                    if existing.get("id") != str(product_id):
+                        raise EntityAlreadyExistsException(entity_name="Product", conflict_field="sku")
+        
+        # Update product using Supabase REST API
+        patch_response = await supabase_client.client.patch(
+            f"{supabase_client.supabase_url}/rest/v1/products",
+            params={"id": f"eq.{product_id}"},
+            json=update_data,
+            headers=supabase_client.headers
+        )
+        
+        if patch_response.status_code != 200 and patch_response.status_code != 204:
+            raise HTTPException(status_code=patch_response.status_code, detail="Failed to update product")
+        
+        # Get updated product
+        updated_response = await supabase_client.client.get(
+            f"{supabase_client.supabase_url}/rest/v1/products",
+            params={"id": f"eq.{product_id}", "select": "*"},
+            headers=supabase_client.headers
+        )
+        
+        if updated_response.status_code == 200:
+            updated_data = updated_response.json()
+            if updated_data:
+                return updated_data[0]
+        
+        raise HTTPException(status_code=500, detail="Failed to retrieve updated product")
+        
+    except Exception as e:
+        if isinstance(e, (EntityNotFoundException, EntityAlreadyExistsException, ForbiddenException)):
+            raise
+        raise HTTPException(status_code=500, detail=f"Error updating product: {str(e)}")
+
+
+@router.delete("/products/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_product(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Delete a specific product.
+    Cache Invalidation: Clears all product-related caches
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can delete products")
+    
+    # Get and delete product
+    query = select(Product).filter(Product.id == product_id)
+    result = await db.execute(query)
+    product = result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    await db.delete(product)
+    await db.commit()
+    
+    # Invalidate all related caches
+    await cache_invalidation_service.invalidate_product(str(product_id))
+    
+    return None
+
+
+# ==================== PRODUCT HIERARCHY OPERATIONS ====================
+
+@router.get("/products/{product_id}/hierarchy", response_model=dict)
+async def get_product_hierarchy(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get complete product hierarchy with modules, sub-modules, and features.
+    Cache: 10 minutes (expensive operation)
+    """
+    cache_key = CacheKeys.product_hierarchy(str(product_id))
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Build hierarchy query
+    query = select(Product).options(
+        selectinload(Product.modules).selectinload(Module.sub_modules).selectinload(SubModule.features)
+    ).filter(Product.id == product_id)
+    
+    result = await db.execute(query)
+    product = result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Build hierarchy structure
+    hierarchy = {
+        "product": {
+            "id": str(product.id),
+            "name": product.name,
+            "label": product.label,
+            "description": product.description,
+            "sku": product.sku,
+            "is_active": product.is_active,
+            "sort_order": product.sort_order,
+        },
+        "modules": []
+    }
+    
+    for module in product.modules:
+        module_data = {
+            "id": str(module.id),
+            "name": module.name,
+            "label": module.label,
+            "description": module.description,
+            "icon": module.icon,
+            "feature_key": module.feature_key,
+            "is_active": module.is_active,
+            "sort_order": module.sort_order,
+            "sub_modules": []
+        }
+        
+        for submodule in module.sub_modules:
+            submodule_data = {
+                "id": str(submodule.id),
+                "name": submodule.name,
+                "label": submodule.label,
+                "description": submodule.description,
+                "icon": submodule.icon,
+                "path": submodule.path,
+                "sort_order": submodule.sort_order,
+                "is_active": submodule.is_active,
+                "features": []
+            }
+            
+            for feature in submodule.features:
+                feature_data = {
+                    "id": str(feature.id),
+                    "name": feature.name,
+                    "label": feature.label,
+                    "description": feature.description,
+                    "icon": feature.icon,
+                    "path": feature.path,
+                    "tier_level": feature.tier_level,
+                    "is_premium": feature.is_premium,
+                    "is_active": feature.is_active,
+                    "sort_order": feature.sort_order,
+                }
+                submodule_data["features"].append(feature_data)
+            
+            module_data["sub_modules"].append(submodule_data)
+        
+        hierarchy["modules"].append(module_data)
+    
+    # Cache the hierarchy
+    await cache_service.set(cache_key, hierarchy, CacheTTL.HIERARCHY)
+    
+    return hierarchy
+
+
+@router.get("/products/{product_id}/granular-details", response_model=dict)
+async def get_product_granular_details(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get detailed product information with usage statistics and relationships.
+    Cache: 10 minutes
+    """
+    cache_key = f"rbac:product_granular:{product_id}"
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Get product with relationships
+    query = select(Product).options(
+        selectinload(Product.modules),
+        selectinload(Product.plans)
+    ).filter(Product.id == product_id)
+    
+    result = await db.execute(query)
+    product = result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Get usage statistics
+    # Note: In a real implementation, you would query usage statistics from analytics tables
+    usage_stats = {
+        "total_subscriptions": 0,
+        "active_subscriptions": 0,
+        "total_modules": len(product.modules),
+        "total_features": 0,
+        "revenue_this_month": 0,
+        "revenue_this_year": 0,
+    }
+    
+    # Count total features
+    for module in product.modules:
+        for submodule in module.sub_modules:
+            usage_stats["total_features"] += len(submodule.features)
+    
+    details = {
+        "product": {
+            "id": str(product.id),
+            "name": product.name,
+            "label": product.label,
+            "description": product.description,
+            "sku": product.sku,
+            "is_active": product.is_active,
+            "is_core": product.is_core,
+            "sort_order": product.sort_order,
+            "price_monthly": product.price_monthly,
+            "price_yearly": product.price_yearly,
+        },
+        "modules": [
+            {
+                "id": str(module.id),
+                "name": module.name,
+                "label": module.label,
+                "feature_key": module.feature_key,
+                "is_active": module.is_active,
+                "sort_order": module.sort_order,
+            }
+            for module in product.modules
+        ],
+        "plans": [
+            {
+                "id": str(plan.id),
+                "name": plan.name,
+                "sku": plan.sku,
+                "tier_level": plan.tier_level,
+                "price_monthly": plan.price_monthly,
+                "price_yearly": plan.price_yearly,
+                "is_active": plan.is_active,
+                "is_recommended": plan.is_recommended,
+            }
+            for plan in product.plans
+        ],
+        "usage_statistics": usage_stats,
+        "relationships": {
+            "total_modules": len(product.modules),
+            "total_plans": len(product.plans),
+            "is_assigned_to_subscriptions": False,  # Would need to query subscriptions
+        }
+    }
+    
+    # Cache the details
+    await cache_service.set(cache_key, details, CacheTTL.HIERARCHY)
+    
+    return details
+
+
+# ==================== PRODUCT RELATIONSHIP OPERATIONS ====================
+
+@router.get("/products/{product_id}/modules", response_model=List[schemas.ModuleResponse])
+async def get_product_modules(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get all modules assigned to a product.
+    Cache: 30 minutes
+    """
+    cache_key = CacheKeys.product_modules(str(product_id))
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Get product modules via product_modules join table
+    query = select(Module).join(
+        ProductModule, ProductModule.module_id == Module.id
+    ).filter(
+        ProductModule.product_id == product_id
+    ).options(
+        selectinload(Module.sub_modules)
+    ).order_by(Module.sort_order)
+    
+    result = await db.execute(query)
+    modules = list(result.scalars().all())
+    
+    # Cache the result
+    await cache_service.set(cache_key, modules, CacheTTL.PRODUCT_DATA)
+    
+    return modules
+
+
+@router.post("/products/{product_id}/modules", status_code=status.HTTP_200_OK)
+async def assign_modules_to_product(
+    product_id: uuid.UUID,
+    module_ids: List[uuid.UUID],
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Assign multiple modules to a product (batch operation).
+    Cache Invalidation: Clears product modules and hierarchy caches
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can assign modules to products")
+    
+    # Verify product exists
+    product_query = select(Product).filter(Product.id == product_id)
+    product_result = await db.execute(product_query)
+    product = product_result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Verify modules exist and assign them
+    assigned_modules = []
+    for module_id in module_ids:
+        # Verify module exists
+        module_query = select(Module).filter(Module.id == module_id)
+        module_result = await db.execute(module_query)
+        module = module_result.scalar_one_or_none()
+        
+        if not module:
+            raise EntityNotFoundException(entity_name="Module", entity_id=module_id)
+        
+        # Check if already assigned
+        existing = await db.execute(
+            select(ProductModule).filter(
+                ProductModule.product_id == product_id,
+                ProductModule.module_id == module_id
+            )
+        )
+        if existing.scalar_one_or_none():
+            continue  # Skip if already assigned
+        
+        # Create product_modules join record
+        pm = ProductModule(
+            product_id=product_id,
+            module_id=module_id,
+            is_included=True,
+            sort_order=module.sort_order
+        )
+        db.add(pm)
+        assigned_modules.append(module)
+    
+    await db.commit()
+    
+    # Invalidate related caches
+    await cache_invalidation_service.invalidate_product_modules(str(product_id))
+    
+    return {
+        "message": f"Successfully assigned {len(assigned_modules)} modules to product",
+        "assigned_modules": [str(m.id) for m in assigned_modules],
+        "product_id": str(product_id)
+    }
+
+
+@router.delete("/products/{product_id}/modules/{module_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def unassign_module_from_product(
+    product_id: uuid.UUID,
+    module_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Unassign a module from a product.
+    Cache Invalidation: Clears product modules and hierarchy caches
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can unassign modules from products")
+    
+    # Find and delete the product_modules record
+    pm_query = select(ProductModule).filter(
+        ProductModule.product_id == product_id,
+        ProductModule.module_id == module_id
+    )
+    pm_result = await db.execute(pm_query)
+    pm = pm_result.scalar_one_or_none()
+    
+    if not pm:
+            raise EntityNotFoundException(
+                entity_name="ProductModule", 
+                entity_id=module_id
+            )
+    
+    await db.delete(pm)
+    await db.commit()
+    
+    # Invalidate related caches
+    await cache_invalidation_service.invalidate_product_modules(str(product_id))
+    
+    return None
+
+
+@router.get("/products/{product_id}/available-modules", response_model=List[schemas.ModuleResponse])
+async def get_available_modules_for_product(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get modules that are not yet assigned to the product.
+    Cache: 30 minutes
+    """
+    cache_key = f"rbac:product_available_modules:{product_id}"
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Get product to verify it exists
+    product_query = select(Product).filter(Product.id == product_id)
+    product_result = await db.execute(product_query)
+    product = product_result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Get IDs of modules already assigned via product_modules
+    assigned_query = select(ProductModule.module_id).filter(ProductModule.product_id == product_id)
+    assigned_result = await db.execute(assigned_query)
+    assigned_ids = {row[0] for row in assigned_result.fetchall()}
+    
+    # Get all modules NOT in assigned_ids
+    query = select(Module).options(
+        selectinload(Module.sub_modules)
+    ).order_by(Module.sort_order)
+    
+    if assigned_ids:
+        query = query.filter(Module.id.notin_(assigned_ids))
+    
+    result = await db.execute(query)
+    available_modules = list(result.scalars().all())
+    
+    # Cache the result
+    await cache_service.set(cache_key, available_modules, CacheTTL.PRODUCT_DATA)
+    
+    return available_modules
+
+
+# ==================== PRODUCT BUNDLE OPERATIONS ====================
+
+@router.post("/products/{product_id}/create-bundle", response_model=dict)
+async def create_product_bundle(
+    product_id: uuid.UUID,
+    additional_submodule_ids: List[uuid.UUID],
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Create a product bundle by combining base product with additional submodules.
+    Cache Invalidation: Clears product hierarchy and related caches
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can create product bundles")
+    
+    # This is a placeholder implementation - in a real system, you would:
+    # 1. Verify the base product exists
+    # 2. Verify all submodules exist and belong to different modules
+    # 3. Create a new product bundle entity
+    # 4. Link the submodules to the bundle
+    
+    return {
+        "message": "Product bundle creation is a placeholder implementation",
+        "base_product_id": str(product_id),
+        "additional_submodules": [str(sid) for sid in additional_submodule_ids],
+        "note": "This endpoint needs full implementation with bundle entity creation"
+    }
+
+
+# ==================== PRODUCT ANALYTICS ====================
+
+@router.get("/products/{product_id}/usage", response_model=dict)
+async def get_product_usage_analytics(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get usage analytics for a product.
+    Cache: 10 minutes (expensive analytics operation)
+    """
+    cache_key = f"rbac:product_usage:{product_id}"
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Get product to verify it exists
+    product_query = select(Product).filter(Product.id == product_id)
+    product_result = await db.execute(product_query)
+    product = product_result.scalar_one_or_none()
+    
+    if not product:
+        raise EntityNotFoundException(entity_name="Product", entity_id=product_id)
+    
+    # Placeholder analytics - in a real implementation, you would:
+    # 1. Query subscription counts
+    # 2. Calculate revenue
+    # 3. Analyze feature usage
+    # 4. Generate trends
+    
+    analytics = {
+        "product_id": str(product_id),
+        "product_name": product.name,
+        "metrics": {
+            "total_subscriptions": 0,
+            "active_subscriptions": 0,
+            "cancelled_subscriptions": 0,
+            "revenue_this_month": 0,
+            "revenue_this_year": 0,
+            "average_subscription_duration": 0,
+            "churn_rate": 0,
+        },
+        "modules": {
+            "total_modules": len(product.modules),
+            "active_modules": len([m for m in product.modules if m.is_active]),
+            "module_usage": {},  # Would contain usage stats per module
+        },
+        "features": {
+            "total_features": 0,
+            "active_features": 0,
+            "feature_usage": {},  # Would contain usage stats per feature
+        },
+        "generated_at": "2026-03-04T15:35:00Z"
+    }
+    
+    # Cache the analytics
+    await cache_service.set(cache_key, analytics, CacheTTL.ANALYTICS)
+    
+    return analytics
+
+
+@router.get("/products/{product_id}/uniqueness", response_model=dict)
+async def get_product_uniqueness_analysis(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Analyze feature uniqueness compared to other products.
+    Cache: 10 minutes
+    """
+    cache_key = f"rbac:product_uniqueness:{product_id}"
+    
+    # Try cache first
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+    
+    # Get product hierarchy
+    hierarchy = await get_product_hierarchy(product_id, db, current_user)
+    
+    # Analyze uniqueness - placeholder implementation
+    uniqueness = {
+        "product_id": str(product_id),
+        "product_name": hierarchy["product"]["name"],
+        "analysis": {
+            "unique_modules": [],  # Modules only in this product
+            "shared_modules": [],  # Modules shared with other products
+            "unique_features": [],  # Features only in this product
+            "shared_features": [],  # Features shared with other products
+            "competitive_score": 0,  # 0-100 score
+        },
+        "recommendations": [
+            "Consider adding more unique features to increase differentiation",
+            "Analyze competitor products for feature gaps",
+        ],
+        "generated_at": "2026-03-04T15:35:00Z"
+    }
+    
+    # Cache the analysis
+    await cache_service.set(cache_key, uniqueness, CacheTTL.ANALYTICS)
+    
+    return uniqueness
+
+
+# ==================== CACHE MANAGEMENT ENDPOINTS ====================
+
+@router.post("/products/{product_id}/cache/invalidate", response_model=dict)
+async def invalidate_product_cache(
+    product_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Manually invalidate cache for a specific product.
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []) and "admin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only admins can invalidate cache")
+    
+    invalidated_count = await cache_invalidation_service.invalidate_product(str(product_id))
+    
+    return {
+        "message": f"Invalidated {invalidated_count} cache keys for product {product_id}",
+        "product_id": str(product_id),
+        "timestamp": "2026-03-04T15:35:00Z"
+    }
+
+
+@router.get("/products/cache/stats", response_model=dict)
+async def get_product_cache_stats(
+    current_user: dict = Depends(get_current_user_payload)
+):
+    """
+    Get cache statistics for product-related data.
+    """
+    # Check permissions
+    if "superadmin" not in current_user.get("roles", []):
+        raise ForbiddenException(detail="Only superadmin can view cache stats")
+    
+    stats = await cache_service.get_stats()
+    
+    # Filter to product-related stats
+    product_stats = {
+        "cache_enabled": stats.get("enabled", False),
+        "cache_status": stats.get("status", "unknown"),
+        "product_keys": {},
+        "total_product_keys": 0,
+    }
+    
+    if "key_counts" in stats:
+        key_counts = stats["key_counts"]
+        for pattern, count in key_counts.items():
+            if "products" in pattern or "product" in pattern:
+                product_stats["product_keys"][pattern] = count
+                product_stats["total_product_keys"] += count
+    
+    return product_stats
